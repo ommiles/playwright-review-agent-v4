@@ -1,0 +1,75 @@
+name: Playwright Code Review Agent
+
+on:
+  pull_request:
+    types: [opened, synchronize, edited]  # 'edited' catches checkbox changes
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      contents: read
+      statuses: write
+
+    steps:
+      - name: Check if review requested via checkbox
+        id: checkbox
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          # Check for checked checkbox: [x] or [X]
+          if echo "$PR_BODY" | grep -qE '\[x\]\s*Run Playwright Code Review|\[X\]\s*Run Playwright Code Review'; then
+            echo "requested=true" >> $GITHUB_OUTPUT
+            echo "✅ Playwright Code Review checkbox is checked"
+          else
+            echo "requested=false" >> $GITHUB_OUTPUT
+            echo "⏭️ Playwright Code Review checkbox not checked - skipping"
+          fi
+
+      - name: Skip (not requested)
+        if: steps.checkbox.outputs.requested != 'true'
+        run: echo "Review not requested via checkbox. Add '- [x] Run Playwright Code Review' to PR description to enable."
+
+      - name: Checkout code
+        if: steps.checkbox.outputs.requested == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check for Playwright file changes
+        if: steps.checkbox.outputs.requested == 'true'
+        id: changed-files
+        run: |
+          FILES=$(git diff --name-only ${{ github.event.pull_request.base.sha }} ${{ github.sha }} | grep 'apps/backend-e2e/playwright/' | grep -v 'README.md' | grep -v 'CONVENTIONS.md' | tr '\n' ' ')
+          echo "files=$FILES" >> $GITHUB_OUTPUT
+          if [ -n "$FILES" ]; then
+            echo "✅ Found Playwright file changes: $FILES"
+          else
+            echo "⏭️ No Playwright files changed"
+          fi
+
+      - name: Skip (no Playwright changes)
+        if: steps.checkbox.outputs.requested == 'true' && steps.changed-files.outputs.files == ''
+        run: echo "No Playwright files changed, skipping review"
+
+      - name: Setup Node.js
+        if: steps.checkbox.outputs.requested == 'true' && steps.changed-files.outputs.files != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        if: steps.checkbox.outputs.requested == 'true' && steps.changed-files.outputs.files != ''
+        run: npm ci
+
+      - name: Run Code Review Agent
+        if: steps.checkbox.outputs.requested == 'true' && steps.changed-files.outputs.files != ''
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ steps.changed-files.outputs.files }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+        run: npm run review
